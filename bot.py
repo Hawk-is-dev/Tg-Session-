@@ -66,58 +66,6 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 BOT_API_ID = int(os.environ["API_ID"])
 BOT_API_HASH = os.environ["API_HASH"]
 
-# Device fingerprint — sent to Telegram on every connection (initConnection),
-# for both Telethon and Pyrogram, for Generate Session AND for every later
-# connection this bot makes. A realistic phone profile instead of the library
-# defaults (which show the server: "PC 64bit" / "CPython 3.x"). Override any of
-# these with env variables; the defaults need no setup.
-DEVICE_MODEL = os.environ.get("DEVICE_MODEL", "Samsung SM-S918B")
-SYSTEM_VERSION = os.environ.get("SYSTEM_VERSION", "SDK 34")
-APP_VERSION = os.environ.get("APP_VERSION", "10.14.5")
-LANG_CODE = os.environ.get("LANG_CODE", "en")
-SYSTEM_LANG_CODE = os.environ.get("SYSTEM_LANG_CODE", "en-US")
-
-def describe_sent_code_channel(sent) -> str:
-    """send_code_request()/send_code() succeeding only means Telegram ACCEPTED
-    the request — it does NOT mean the code shows up inside the Telegram app.
-    Telegram itself decides the delivery channel (app message / SMS / voice
-    call / flash call / email), based on things like whether another session
-    is already active on that number. This turns that decision into something
-    a human can act on, for both Telethon (class-based .type) and Pyrogram
-    (enum-based .type)."""
-    raw = getattr(sent, "type", None)
-    if raw is None:
-        return "an unknown channel"
-    name = getattr(raw, "name", None) or type(raw).__name__
-    key = name.upper().replace("SENTCODETYPE", "").replace("_", "")
-    if "FLASH" in key:
-        return "a flash/missed call — Telegram reads the code off the incoming caller ID, the number needs real call reception"
-    if "MISSED" in key:
-        return "a missed call — the number needs real call reception"
-    if "SETUP" in key:
-        return "a recovery email that first needs to be set up — this number has no code delivery method yet"
-    if "EMAIL" in key:
-        return "the account's recovery email, not the Telegram app or SMS"
-    if "FRAGMENT" in key:
-        return "Fragment (fragment.com), not a normal SMS"
-    if "CALL" in key:
-        return "a VOICE CALL reading out the code — the number needs to be able to receive calls, not just SMS"
-    if "SMS" in key:
-        return "a real SMS text to this number"
-    if "APP" in key:
-        return "inside the Telegram app itself (only happens when another session is already active on this number)"
-    return f"an unrecognized channel ({name})"
-
-
-TELETHON_DEVICE = dict(
-    device_model=DEVICE_MODEL, system_version=SYSTEM_VERSION, app_version=APP_VERSION,
-    lang_code=LANG_CODE, system_lang_code=SYSTEM_LANG_CODE,
-)
-PYRO_DEVICE = dict(
-    device_model=DEVICE_MODEL, system_version=SYSTEM_VERSION, app_version=APP_VERSION,
-    lang_code=LANG_CODE,
-)
-
 WORK_DIR = "work"
 
 MODE_DESTROYER = "destroyer"
@@ -278,6 +226,180 @@ def manual_telethon_session_from_sqlite(session_file_path: str):
     session.set_dc(dc_id, server_address, port)
     session.auth_key = AuthKey(data=auth_key_bytes)
     return session
+
+
+# ════════════════════════════════════════════════════════════════
+#  SESSION DEDUPE — like Merger, but identifies each session by its real
+#  Telegram account (me.id), keeps only the FIRST copy of each account,
+#  and silently drops every later duplicate. Built for big messy batches
+#  (hundreds of files): no per-file messages (would spam the chat / risk
+#  Telegram rate-limiting the bot's own replies) — one progress message is
+#  edited in place instead, and a FloodWait from Telegram is waited out and
+#  retried rather than treated as a failure.
+# ════════════════════════════════════════════════════════════════
+
+DEDUPE_PROGRESS_EVERY = 25
+DEDUPE_PACE_SECONDS = 0.3  # small gap between checks so we don't hammer Telegram
+
+
+def dedupe_done_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ Done — build deduped zip", callback_data="dedupedone:yes")],
+    ])
+
+
+async def process_one_dedupe_session(state: dict, path: str, display_name: str):
+    path_no_ext = path[:-len(".session")] if path.endswith(".session") else path
+
+    client, lib = None, None
+    try:
+        client = await get_authorized_telethon_client(session_path_no_ext=path_no_ext)
+        lib = "Telethon"
+    except Exception:
+        try:
+            client = await get_authorized_pyrogram_client(session_path_no_ext=path_no_ext)
+            lib = "Pyrogram"
+        except Exception:
+            client = None
+
+    if client is None:
+        state["invalid"] += 1
+        return
+
+    try:
+        me = await client.get_me()
+    except Exception as e:
+        wait_s = flood_wait_seconds(e)
+        await disconnect_quietly(client, lib)
+        if wait_s:
+            # Telegram asked us to slow down — honor it, then retry this same
+            # file once rather than counting it as invalid.
+            await asyncio.sleep(min(wait_s, 120) + 1)
+            return await process_one_dedupe_session(state, path, display_name)
+        state["invalid"] += 1
+        return
+
+    await disconnect_quietly(client, lib)
+
+    uid = me.id
+    if uid in state["seen_ids"]:
+        state["duplicates"] += 1
+        return
+
+    state["seen_ids"].add(uid)
+    label = phone_label(me)
+    final_name = f"{label.lstrip('+@')}.session"
+    state["unique_items"].append({"path": path, "label": label, "name": final_name})
+
+
+def _dedupe_progress_text(done: int, total: int, state: dict) -> str:
+    return (
+        f"🔎 Checking {done}/{total}...\n"
+        f"✅ Unique accounts so far: {len(state['unique_items'])}\n"
+        f"♻️ Duplicates skipped: {state['duplicates']}\n"
+        f"⚪ Invalid / logged-out: {state['invalid']}"
+    )
+
+
+async def handle_dedupe_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    state = context.user_data["dedupe_state"]
+    if state["dir"] is None:
+        state["dir"] = await merge_dir_for(update)
+
+    doc = update.message.document
+    fname = doc.file_name or "file"
+    local_path = os.path.join(state["dir"], f"{state['total_seen']}_{fname}")
+    tg_file = await doc.get_file()
+    await tg_file.download_to_drive(local_path)
+
+    session_paths = []
+    if fname.lower().endswith(".session"):
+        session_paths = [(local_path, fname)]
+    elif fname.lower().endswith(".zip"):
+        extract_dir = local_path + "_x"
+        os.makedirs(extract_dir, exist_ok=True)
+        try:
+            with zipfile.ZipFile(local_path, "r") as z:
+                z.extractall(extract_dir)
+        except zipfile.BadZipFile:
+            await update.message.reply_text("❌ That file isn't a valid zip.")
+            return
+        for dirpath, _, files in os.walk(extract_dir):
+            for f in files:
+                if f.endswith(".session"):
+                    p = os.path.join(dirpath, f)
+                    session_paths.append((p, f))
+        if not session_paths:
+            await update.message.reply_text("⚠️ No .session files found inside that zip.")
+            return
+    else:
+        await update.message.reply_text("Send a .session file, or a .zip containing .session files.")
+        return
+
+    total = len(session_paths)
+    state["total_seen"] += total
+    progress_msg = await update.message.reply_text(_dedupe_progress_text(0, total, state))
+
+    for i, (p, name) in enumerate(session_paths, start=1):
+        await process_one_dedupe_session(state, p, name)
+        if i % DEDUPE_PROGRESS_EVERY == 0 or i == total:
+            try:
+                await progress_msg.edit_text(_dedupe_progress_text(i, total, state))
+            except Exception:
+                pass  # "message not modified" or a transient edit error — keep going regardless
+        if i < total:
+            await asyncio.sleep(DEDUPE_PACE_SECONDS)
+
+    await update.message.reply_text(
+        f"Batch of {total} file(s) done.\n\n"
+        f"✅ Unique accounts so far: {len(state['unique_items'])}\n"
+        f"♻️ Duplicates skipped so far: {state['duplicates']}\n"
+        f"⚪ Invalid / logged-out so far: {state['invalid']}\n\n"
+        f"Send more .session files / .zip(s), or tap Done to build the deduped zip.",
+        reply_markup=dedupe_done_keyboard(),
+    )
+
+
+async def on_dedupe_done(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    state = context.user_data.get("dedupe_state")
+
+    if not state or not state["unique_items"]:
+        await query.edit_message_text("No unique, valid sessions were collected yet.")
+        return
+
+    chat_id = update.effective_chat.id
+    zip_dir = state["dir"] or await merge_dir_for(update)
+    zip_path = os.path.join(zip_dir, "deduped_sessions.zip")
+
+    used = {}
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        for item in state["unique_items"]:
+            name = item["name"]
+            if name in used:
+                used[name] += 1
+                base, ext = os.path.splitext(name)
+                name = f"{base}_{used[name]}{ext}"
+            else:
+                used[name] = 0
+            zf.write(item["path"], arcname=name)
+
+    summary = (
+        f"✅ Done — {state['total_seen']} file(s) in.\n\n"
+        f"📦 Unique accounts: {len(state['unique_items'])}\n"
+        f"♻️ Duplicates removed: {state['duplicates']}\n"
+        f"⚪ Invalid / logged-out: {state['invalid']}"
+    )
+    await query.edit_message_text(summary)
+    await context.bot.send_document(
+        chat_id, zip_path,
+        caption=f"📦 {len(state['unique_items'])} unique .session file(s) — keep this private.",
+    )
+    await context.bot.send_message(chat_id, "All done 👍", reply_markup=back_to_menu_keyboard())
+
+    shutil.rmtree(os.path.join(WORK_DIR, str(chat_id)), ignore_errors=True)
+    context.user_data.pop("dedupe_state", None)
 
 
 # ════════════════════════════════════════════════════════════════
@@ -618,16 +740,16 @@ async def process_and_report_convert(update: Update, direction, session_files, s
 
 async def get_authorized_telethon_client(session_path_no_ext=None, session_string=None):
     if session_string:
-        client = TelethonClient(TelethonStringSession(session_string), BOT_API_ID, BOT_API_HASH, **TELETHON_DEVICE)
+        client = TelethonClient(TelethonStringSession(session_string), BOT_API_ID, BOT_API_HASH)
         await client.connect()
     else:
         session_file_path = session_path_no_ext + ".session"
         try:
-            client = TelethonClient(session_path_no_ext, BOT_API_ID, BOT_API_HASH, **TELETHON_DEVICE)
+            client = TelethonClient(session_path_no_ext, BOT_API_ID, BOT_API_HASH)
             await client.connect()
         except Exception:
             manual_session = manual_telethon_session_from_sqlite(session_file_path)
-            client = TelethonClient(manual_session, BOT_API_ID, BOT_API_HASH, **TELETHON_DEVICE)
+            client = TelethonClient(manual_session, BOT_API_ID, BOT_API_HASH)
             await client.connect()
 
     if not await client.is_user_authorized():
@@ -643,12 +765,12 @@ async def get_authorized_pyrogram_client(session_path_no_ext=None, session_strin
     if session_string:
         client = PyroClient(
             name="mem", api_id=BOT_API_ID, api_hash=BOT_API_HASH,
-            session_string=session_string, in_memory=True, **PYRO_DEVICE,
+            session_string=session_string, in_memory=True,
         )
     else:
         workdir = os.path.dirname(session_path_no_ext) or "."
         name = os.path.basename(session_path_no_ext)
-        client = PyroClient(name=name, api_id=BOT_API_ID, api_hash=BOT_API_HASH, workdir=workdir, **PYRO_DEVICE)
+        client = PyroClient(name=name, api_id=BOT_API_ID, api_hash=BOT_API_HASH, workdir=workdir)
 
     await client.connect()
     try:
@@ -1065,19 +1187,19 @@ async def handle_single_gen_text(update: Update, context: ContextTypes.DEFAULT_T
         api_id, api_hash = flow["api_id"], flow["api_hash"]
         try:
             if kind == "string" and fmt == "pyrogram":
-                client = PyroClient(name="mem", api_id=api_id, api_hash=api_hash, in_memory=True, **PYRO_DEVICE)
+                client = PyroClient(name="mem", api_id=api_id, api_hash=api_hash, in_memory=True)
                 await client.connect()
                 sent = await client.send_code(phone)
                 phone_code_hash = sent.phone_code_hash
             elif kind == "file":
                 gen_dir = await gen_dir_for(update)
                 file_path = os.path.join(gen_dir, safe_phone(phone))
-                client = TelethonClient(file_path, api_id, api_hash, **TELETHON_DEVICE)
+                client = TelethonClient(file_path, api_id, api_hash)
                 await client.connect()
                 sent = await client.send_code_request(phone)
                 phone_code_hash = sent.phone_code_hash
             else:  # string + telethon
-                client = TelethonClient(TelethonStringSession(), api_id, api_hash, **TELETHON_DEVICE)
+                client = TelethonClient(TelethonStringSession(), api_id, api_hash)
                 await client.connect()
                 sent = await client.send_code_request(phone)
                 phone_code_hash = sent.phone_code_hash
@@ -1086,13 +1208,8 @@ async def handle_single_gen_text(update: Update, context: ContextTypes.DEFAULT_T
             return
 
         flow.update({"phone": phone, "client": client, "phone_code_hash": phone_code_hash, "step": "otp"})
-        channel = describe_sent_code_channel(sent)
         await update.message.reply_text(
-            f"{banner('Step 3 / 3 — Verification Code')}\n"
-            f"📩 Telegram accepted the request. It will deliver the code via:\n"
-            f"👉 {channel}\n\n"
-            f"If nothing arrives in a minute, this number likely can't receive that channel "
-            f"(e.g. SMS-only number, but Telegram chose a voice call). Enter the code here once you get it.",
+            f"{banner('Step 3 / 3 — Verification Code')}\n📩 Code sent. Enter it here.",
             parse_mode="Markdown",
         )
         return
@@ -1237,7 +1354,7 @@ async def zip_send_code_for_current(update: Update, context: ContextTypes.DEFAUL
 
     client = None
     try:
-        client = TelethonClient(file_path, api_id, api_hash, **TELETHON_DEVICE)
+        client = TelethonClient(file_path, api_id, api_hash)
         await client.connect()
         sent = await client.send_code_request(phone)
     except Exception as e:
@@ -1261,11 +1378,7 @@ async def zip_send_code_for_current(update: Update, context: ContextTypes.DEFAUL
     flow["client"] = client
     flow["phone_code_hash"] = sent.phone_code_hash
     flow["step"] = "zip_otp"
-    channel = describe_sent_code_channel(sent)
-    await update.message.reply_text(
-        f"📩 [{i+1}/{len(flow['phones'])}] {phone} — Telegram will deliver the code via: {channel}\n"
-        f"Enter it once you get it."
-    )
+    await update.message.reply_text(f"📩 [{i+1}/{len(flow['phones'])}] Code sent to {phone}. Enter it:")
 
 
 async def zip_handle_otp(update: Update, context: ContextTypes.DEFAULT_TYPE, raw_otp: str):
@@ -1400,6 +1513,19 @@ EXPLAIN = {
         "so far is bundled into a single .zip. Original files are kept "
         "byte-for-byte untouched."
     ),
+    "dedupe": (
+        "Send one or more .zip(s) / .session files — e.g. an old messy "
+        "backup with hundreds of sessions, many of them the same account "
+        "saved more than once.\n\n"
+        "Each session is logged into and identified by its real Telegram "
+        "account (not just the file name), so even differently-named "
+        "duplicates of the same account are caught. Only the *first* copy "
+        "of each account is kept; every later duplicate is dropped. "
+        "Invalid / already-logged-out sessions are skipped too.\n\n"
+        "This checks every file for real (it logs in), so a big batch "
+        "takes a while — progress updates as it goes. Tap Done when you're "
+        "ready for the final, deduped zip."
+    ),
     "generate": (
         "Create a brand-new session for an account you control. "
         "Choose an output shape below."
@@ -1446,6 +1572,9 @@ def main_menu_keyboard():
         [
             InlineKeyboardButton("🔍 Session Info", callback_data="menu:info"),
             InlineKeyboardButton("📦 Merger", callback_data="menu:merger"),
+        ],
+        [
+            InlineKeyboardButton("🧹 Dedupe Sessions", callback_data="menu:dedupe"),
         ],
         [
             InlineKeyboardButton("🆕 Generate", callback_data="menu:generate"),
@@ -1632,6 +1761,18 @@ async def on_menu_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
+    if choice == "dedupe":
+        context.user_data["dedupe_state"] = {
+            "dir": None, "seen_ids": set(), "unique_items": [],
+            "duplicates": 0, "invalid": 0, "total_seen": 0,
+        }
+        await query.edit_message_text(
+            f"{banner('Dedupe Sessions')}\n{EXPLAIN['dedupe']}",
+            reply_markup=InlineKeyboardMarkup([back_row("backmenu")]),
+            parse_mode="Markdown",
+        )
+        return
+
     if choice == "changer":
         await query.edit_message_text(
             f"{banner('Session Changer')}\n{EXPLAIN['changer']}",
@@ -1768,6 +1909,10 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await handle_merge_document(update, context)
         return
 
+    if "dedupe_state" in context.user_data:
+        await handle_dedupe_document(update, context)
+        return
+
     if "gen_flow" in context.user_data:
         await update.message.reply_text("Finish the current step with text, or /cancel to abort.")
         return
@@ -1824,6 +1969,10 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Send a .session file or a .zip containing .session files.")
         return
 
+    if "dedupe_state" in context.user_data:
+        await update.message.reply_text("Send a .session file or a .zip containing .session files.")
+        return
+
     flow = context.user_data.get("gen_flow")
     if flow:
         if flow["kind"] == "zip":
@@ -1865,6 +2014,7 @@ def main():
     app.add_handler(CallbackQueryHandler(on_menu_chosen, pattern=r"^menu:"))
     app.add_handler(CallbackQueryHandler(on_terminator_confirm, pattern=r"^confirm:"))
     app.add_handler(CallbackQueryHandler(on_merge_done, pattern=r"^mergedone:"))
+    app.add_handler(CallbackQueryHandler(on_dedupe_done, pattern=r"^dedupedone:"))
     app.add_handler(CallbackQueryHandler(on_back_to_menu, pattern=r"^backmenu$"))
     app.add_handler(CallbackQueryHandler(on_gen_kind_chosen, pattern=r"^gen:"))
     app.add_handler(CallbackQueryHandler(on_string_format_chosen, pattern=r"^genfmt:"))

@@ -33,6 +33,7 @@ import logging
 import asyncio
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand, Message, CallbackQuery, Bot
+from telegram.error import TelegramError
 from telegram.ext import (
     Application,
     MessageHandler,
@@ -48,11 +49,15 @@ from telethon.crypto import AuthKey
 from telethon.tl.functions.account import GetAuthorizationsRequest, ResetAuthorizationRequest
 from telethon.errors import SessionPasswordNeededError as TelethonPasswordNeeded
 from telethon.errors import FloodWaitError as TelethonFloodWait
+from telethon.errors import PhoneCodeInvalidError as TelethonCodeInvalid
+from telethon.errors import PhoneCodeExpiredError as TelethonCodeExpired
 
 from pyrogram import Client as PyroClient
 from pyrogram.raw.functions.account import GetAuthorizations, ResetAuthorization
 from pyrogram.errors import SessionPasswordNeeded as PyroPasswordNeeded
 from pyrogram.errors import FloodWait as PyroFloodWait
+from pyrogram.errors import PhoneCodeInvalid as PyroCodeInvalid
+from pyrogram.errors import PhoneCodeExpired as PyroCodeExpired
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("session-control-center")
@@ -95,11 +100,9 @@ _SMALL_CAPS = str.maketrans(
 
 
 def sc(text: str) -> str:
-    """Convert text to small caps. Safe to call on text that's already
-    been converted — only plain ASCII a-z gets touched, so it's idempotent
-    and safe to apply broadly (digits, emoji, Markdown syntax, and already
-    -converted small-caps characters all pass through untouched)."""
-    return text.lower().translate(_SMALL_CAPS)
+    """Normal font — kept as a no-op (rather than removing ~40 call sites)
+    so every existing sc(...) call across the bot renders as plain text."""
+    return text
 
 
 def banner(title: str, body: str = "") -> str:
@@ -107,6 +110,35 @@ def banner(title: str, body: str = "") -> str:
     if body:
         out += f"\n{body}"
     return out
+
+
+async def deliver_sensitive(update: Update, context: ContextTypes.DEFAULT_TYPE, *,
+                             text: str = None, document_path: str = None,
+                             caption: str = None, parse_mode: str = None) -> bool:
+    """Sends a session string/file to the USER'S OWN DM, never into whatever
+    chat (possibly a group) the command happened to run in. If the bot can't
+    message them privately yet (they've never opened a DM with it), nothing
+    sensitive is sent anywhere — they're told to DM the bot first, with no
+    fallback that would leak a session into a group. Returns True if the DM
+    actually went through."""
+    user_id = update.effective_user.id
+    same_chat = update.effective_chat.id == user_id  # already a private chat with the bot
+    try:
+        if document_path:
+            await context.bot.send_document(user_id, document_path, caption=caption, parse_mode=parse_mode)
+        else:
+            await context.bot.send_message(user_id, text, parse_mode=parse_mode)
+    except TelegramError:
+        await update.message.reply_text(
+            "⚠️ I couldn't DM you this — please message me privately first "
+            "(tap my name, hit /start there), then run this again. "
+            "Nothing sensitive is sent into this chat."
+        )
+        return False
+
+    if not same_chat:
+        await update.message.reply_text("✅ Sent to your DM — check your private chat with me.")
+    return True
 
 
 _PROTECTED_RE = re.compile(r"(@\w+|/[a-zA-Z_]+|https?://\S+|`[^`]*`)")
@@ -240,6 +272,346 @@ def manual_telethon_session_from_sqlite(session_file_path: str):
 
 DEDUPE_PROGRESS_EVERY = 25
 DEDUPE_PACE_SECONDS = 0.3  # small gap between checks so we don't hammer Telegram
+
+
+# ════════════════════════════════════════════════════════════════
+#  REGENERATE SESSIONS — a SEPARATE feature from normal Generate (that one
+#  is untouched). Takes a zip of EXISTING valid .session files. For each:
+#    1. Logs in with the OLD session (bot's own BOT_API_ID/HASH — fine for
+#       just reading, no new session is created from this) to confirm it's
+#       valid and read its phone number. Stays connected.
+#    2. A brand-new client, using one of the user-supplied API_ID/HASH pairs
+#       (max MAX_SESSIONS_PER_API_PAIR sessions per pair), requests a fresh
+#       login code for that same phone. Because the OLD client is STILL
+#       connected right now, Telegram treats this as "another device is
+#       already active" and delivers the new code AS AN IN-APP MESSAGE
+#       (777000) — not SMS/call — regardless of which api_id asked for it.
+#    3. The OLD client reads that message and extracts the code — no manual
+#       typing needed.
+#    4. The NEW client signs in with that code, producing a brand-new
+#       session string under the chosen API_ID/HASH, sent straight to DM.
+#  NOTE: the live Telegram calls here (requesting a code while another
+#  session is active, then reading it back from 777000) follow the same
+#  pattern already proven in a different bot, but have not been exercised
+#  against live Telegram from inside *this* codebase — verify the first
+#  real run carefully.
+# ════════════════════════════════════════════════════════════════
+
+MAX_SESSIONS_PER_API_PAIR = 15
+REGEN_CODE_WAIT_SECONDS = int(os.environ.get("REGEN_CODE_WAIT_SECONDS", "45"))
+REGEN_CODE_POLL_SECONDS = 2
+TELEGRAM_SERVICE_ID = 777000
+_CODE_RE = re.compile(r"\b(\d{4,7})\b")
+
+
+def regen_done_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ Done collecting — continue", callback_data="regendone:yes")],
+    ])
+
+
+def regen_confirm_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("▶️ Begin", callback_data="regenbegin:yes")],
+    ])
+
+
+async def process_one_regen_candidate(state: dict, path: str, display_name: str):
+    path_no_ext = path[:-len(".session")] if path.endswith(".session") else path
+
+    client, lib = None, None
+    try:
+        client = await get_authorized_telethon_client(session_path_no_ext=path_no_ext)
+        lib = "Telethon"
+    except Exception:
+        try:
+            client = await get_authorized_pyrogram_client(session_path_no_ext=path_no_ext)
+            lib = "Pyrogram"
+        except Exception:
+            client = None
+
+    if client is None:
+        state["invalid"] += 1
+        return
+
+    try:
+        me = await client.get_me()
+    except Exception:
+        state["invalid"] += 1
+        await disconnect_quietly(client, lib)
+        return
+    await disconnect_quietly(client, lib)
+
+    label = phone_label(me)
+    if not label.startswith("+"):
+        # No real phone number on this account — can't request a new code for it.
+        state["invalid"] += 1
+        return
+
+    if label in state["seen_phones"]:
+        state["duplicates"] += 1
+        return
+
+    state["seen_phones"].add(label)
+    state["sessions"].append({"path": path, "lib": lib, "phone": label, "label": label})
+
+
+def _regen_progress_text(done: int, total: int, state: dict) -> str:
+    return (
+        f"🔎 Checking {done}/{total}...\n"
+        f"✅ Valid so far: {len(state['sessions'])}\n"
+        f"♻️ Duplicate accounts skipped: {state['duplicates']}\n"
+        f"⚪ Invalid / logged-out: {state['invalid']}"
+    )
+
+
+async def handle_regen_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    state = context.user_data["regen_state"]
+    if state["dir"] is None:
+        state["dir"] = await merge_dir_for(update)
+
+    doc = update.message.document
+    fname = doc.file_name or "file"
+    local_path = os.path.join(state["dir"], f"{len(state['sessions']) + state['invalid']}_{fname}")
+    tg_file = await doc.get_file()
+    await tg_file.download_to_drive(local_path)
+
+    session_paths = []
+    if fname.lower().endswith(".session"):
+        session_paths = [(local_path, fname)]
+    elif fname.lower().endswith(".zip"):
+        extract_dir = local_path + "_x"
+        os.makedirs(extract_dir, exist_ok=True)
+        try:
+            with zipfile.ZipFile(local_path, "r") as z:
+                z.extractall(extract_dir)
+        except zipfile.BadZipFile:
+            await update.message.reply_text("❌ That file isn't a valid zip.")
+            return
+        for dirpath, _, files in os.walk(extract_dir):
+            for f in files:
+                if f.endswith(".session"):
+                    session_paths.append((os.path.join(dirpath, f), f))
+        if not session_paths:
+            await update.message.reply_text("⚠️ No .session files found inside that zip.")
+            return
+    else:
+        await update.message.reply_text("Send a .session file, or a .zip containing .session files.")
+        return
+
+    total = len(session_paths)
+    progress_msg = await update.message.reply_text(_regen_progress_text(0, total, state))
+    for i, (p, name) in enumerate(session_paths, start=1):
+        await process_one_regen_candidate(state, p, name)
+        if i % 25 == 0 or i == total:
+            try:
+                await progress_msg.edit_text(_regen_progress_text(i, total, state))
+            except Exception:
+                pass
+        if i < total:
+            await asyncio.sleep(0.3)
+
+    await update.message.reply_text(
+        f"Batch of {total} file(s) done — {len(state['sessions'])} valid so far.\n\n"
+        f"Send more .session files / .zip(s), or tap Done when you're ready to continue.",
+        reply_markup=regen_done_keyboard(),
+    )
+
+
+async def on_regen_collect_done(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    state = context.user_data.get("regen_state")
+
+    if not state or not state["sessions"]:
+        await query.edit_message_text("No valid sessions were collected yet.")
+        return
+
+    n = len(state["sessions"])
+    needed = -(-n // MAX_SESSIONS_PER_API_PAIR)  # ceil division
+    state["needed_pairs"] = needed
+    state["api_pairs"] = []
+    state["step"] = "collect_api"
+
+    extra = []
+    if state["duplicates"]:
+        extra.append(f"{state['duplicates']} duplicate account(s) skipped")
+    if state["invalid"]:
+        extra.append(f"{state['invalid']} invalid/skipped")
+    extra_text = f" ({', '.join(extra)})" if extra else ""
+
+    await query.edit_message_text(
+        f"✅ {n} valid session(s) collected{extra_text}.\n\n"
+        f"To keep new logins under {MAX_SESSIONS_PER_API_PAIR} per API_ID, you need "
+        f"*{needed}* API_ID/API_HASH pair(s) (max {MAX_SESSIONS_PER_API_PAIR} sessions each).\n\n"
+        f"Send API_ID for pair 1/{needed}:",
+        parse_mode="Markdown",
+    )
+
+
+async def handle_regen_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    state = context.user_data["regen_state"]
+    step = state["step"]
+    text = (update.message.text or "").strip()
+
+    if step != "collect_api":
+        await update.message.reply_text("Send a .session file or a .zip containing .session files.")
+        return
+
+    if "pending_api_id" not in state:
+        if not text.isdigit():
+            await update.message.reply_text("⚠️ API_ID must be numeric. Send it again:")
+            return
+        state["pending_api_id"] = int(text)
+        await update.message.reply_text(
+            f"Now send API_HASH for pair {len(state['api_pairs']) + 1}/{state['needed_pairs']}:"
+        )
+        return
+
+    state["api_pairs"].append({"api_id": state.pop("pending_api_id"), "api_hash": text})
+    done_pairs = len(state["api_pairs"])
+    if done_pairs < state["needed_pairs"]:
+        await update.message.reply_text(
+            f"✅ Pair {done_pairs}/{state['needed_pairs']} saved.\n\n"
+            f"Send API_ID for pair {done_pairs + 1}/{state['needed_pairs']}:"
+        )
+        return
+
+    state["step"] = "confirm"
+    await update.message.reply_text(
+        f"All {state['needed_pairs']} pair(s) saved.\n\n"
+        f"Tap below when ready — I'll go through all {len(state['sessions'])} session(s) "
+        f"one by one. This takes a while (each one waits for its own fresh code).",
+        reply_markup=regen_confirm_keyboard(),
+    )
+
+
+def _api_pair_for_index(state: dict, index: int) -> dict:
+    pair_idx = index // MAX_SESSIONS_PER_API_PAIR
+    return state["api_pairs"][min(pair_idx, len(state["api_pairs"]) - 1)]
+
+
+async def _fetch_self_sent_code(old_client, lib: str, since_ts: float):
+    deadline = asyncio.get_event_loop().time() + REGEN_CODE_WAIT_SECONDS
+    while asyncio.get_event_loop().time() < deadline:
+        try:
+            if lib == "Telethon":
+                messages = await old_client.get_messages(TELEGRAM_SERVICE_ID, limit=5)
+                for m in messages:
+                    msg_ts = m.date.timestamp() if m.date else 0
+                    if msg_ts >= since_ts:
+                        match = _CODE_RE.search(m.message or "")
+                        if match:
+                            return match.group(1)
+            else:  # Pyrogram
+                async for m in old_client.get_chat_history(TELEGRAM_SERVICE_ID, limit=5):
+                    msg_date = m.date
+                    msg_ts = msg_date.timestamp() if hasattr(msg_date, "timestamp") else (msg_date or 0)
+                    if msg_ts >= since_ts:
+                        match = _CODE_RE.search(m.text or m.caption or "")
+                        if match:
+                            return match.group(1)
+        except Exception:
+            pass
+        await asyncio.sleep(REGEN_CODE_POLL_SECONDS)
+    return None
+
+
+async def run_regen_batch(context: ContextTypes.DEFAULT_TYPE, user_id: int, chat_id: int, state: dict):
+    sessions = state["sessions"]
+    total = len(sessions)
+    done_ok, failed = 0, 0
+
+    for idx, item in enumerate(sessions):
+        phone = item["phone"]
+        old_path_no_ext = item["path"][:-len(".session")] if item["path"].endswith(".session") else item["path"]
+        old_lib = item["lib"]
+        api_pair = _api_pair_for_index(state, idx)
+
+        old_client = None
+        new_client = None
+        try:
+            # Reconnect with the OLD session and keep it alive during this step.
+            if old_lib == "Telethon":
+                old_client = await get_authorized_telethon_client(session_path_no_ext=old_path_no_ext)
+            else:
+                old_client = await get_authorized_pyrogram_client(session_path_no_ext=old_path_no_ext)
+
+            since_ts = time.time()  # wall-clock, compared against message dates below
+
+            # Fresh client, user-supplied api credentials — this becomes the new session.
+            new_client = TelethonClient(TelethonStringSession(), api_pair["api_id"], api_pair["api_hash"])
+            await new_client.connect()
+            sent = await new_client.send_code_request(phone)
+
+            code = await _fetch_self_sent_code(old_client, old_lib, since_ts)
+            if not code:
+                failed += 1
+                await context.bot.send_message(chat_id, f"⏱️ {phone} — no code arrived in time. Skipped.")
+                continue
+
+            try:
+                await new_client.sign_in(phone=phone, code=code, phone_code_hash=sent.phone_code_hash)
+            except TelethonPasswordNeeded:
+                failed += 1
+                await context.bot.send_message(
+                    chat_id,
+                    f"🔒 {phone} — has 2-Step Verification, can't be fully automated. Skipped."
+                )
+                continue
+
+            new_string = new_client.session.save()
+            done_ok += 1
+            await context.bot.send_message(
+                chat_id,
+                f"🔑 *{phone}*\n`{new_string}`",
+                parse_mode="Markdown",
+            )
+        except Exception as e:
+            failed += 1
+            await context.bot.send_message(chat_id, f"❌ {phone} — {type(e).__name__}: {e}. Skipped.")
+        finally:
+            await disconnect_quietly(old_client, old_lib) if old_client else None
+            if new_client is not None:
+                try:
+                    await new_client.disconnect()
+                except Exception:
+                    pass
+        await asyncio.sleep(1)
+
+    await context.bot.send_message(
+        chat_id,
+        f"✅ Done — {done_ok}/{total} new session(s) sent above, {failed} skipped.",
+        reply_markup=back_to_menu_keyboard(),
+    )
+
+
+async def on_regen_begin(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    state = context.user_data.get("regen_state")
+    if not state or state.get("step") != "confirm":
+        await query.edit_message_text("Nothing to begin — this flow may have expired.")
+        return
+
+    user_id = update.effective_user.id
+    try:
+        await context.bot.send_message(
+            user_id,
+            f"▶️ Starting your Regenerate Sessions batch — {len(state['sessions'])} session(s). "
+            f"New strings will be sent here one by one as they're ready."
+        )
+    except TelegramError:
+        await query.edit_message_text(
+            "⚠️ I can't DM you yet — please message me privately first (/start there), "
+            "then tap Begin again. Nothing has started."
+        )
+        return
+
+    state["step"] = "running"
+    await query.edit_message_text(f"▶️ Started — check your DM for progress and new strings.")
+    asyncio.create_task(run_regen_batch(context, user_id, user_id, dict(state)))
+    context.user_data.pop("regen_state", None)
 
 
 def dedupe_done_keyboard():
@@ -392,8 +764,8 @@ async def on_dedupe_done(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"⚪ Invalid / logged-out: {state['invalid']}"
     )
     await query.edit_message_text(summary)
-    await context.bot.send_document(
-        chat_id, zip_path,
+    await deliver_sensitive(
+        update, context, document_path=zip_path,
         caption=f"📦 {len(state['unique_items'])} unique .session file(s) — keep this private.",
     )
     await context.bot.send_message(chat_id, "All done 👍", reply_markup=back_to_menu_keyboard())
@@ -1092,8 +1464,9 @@ async def on_merge_done(update: Update, context: ContextTypes.DEFAULT_TYPE):
             zf.write(item["path"], arcname=name)
 
     await query.edit_message_text(f"✅ Merged {len(state['items'])} valid session(s) into one zip.")
-    await context.bot.send_document(
-        chat_id, zip_path, caption=f"📦 {len(state['items'])} merged .session files — keep this private."
+    await deliver_sensitive(
+        update, context, document_path=zip_path,
+        caption=f"📦 {len(state['items'])} merged .session files — keep this private.",
     )
     await context.bot.send_message(chat_id, "All done 👍", reply_markup=back_to_menu_keyboard())
 
@@ -1132,6 +1505,25 @@ async def cancel_flow(update: Update, context: ContextTypes.DEFAULT_TYPE, reason
             pass
     await update.message.reply_text(f"❌ {reason}")
     context.user_data.pop("gen_flow", None)
+
+
+async def retry_flow(update: Update, context: ContextTypes.DEFAULT_TYPE, reason: str, client=None):
+    """Same idea as cancel_flow, but for a failure that doesn't need to wipe
+    everything: the API_ID/API_HASH already entered are kept, and the user
+    just sends a phone number again instead of starting completely over."""
+    if client is not None:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+    flow = context.user_data.get("gen_flow")
+    if not flow:
+        await update.message.reply_text(f"❌ {reason}")
+        return
+    for key in ("client", "phone", "phone_code_hash"):
+        flow.pop(key, None)
+    flow["step"] = "phone"
+    await update.message.reply_text(f"❌ {reason}\n\n🔁 Send a phone number to try again:")
 
 
 # ---------- String Session & single Session File (shared step logic) ----------
@@ -1227,8 +1619,31 @@ async def handle_single_gen_text(update: Update, context: ContextTypes.DEFAULT_T
             flow["step"] = "2fa"
             await update.message.reply_text("🔒 2-Step Verification is enabled. Send the password:")
             return
+        except (TelethonCodeInvalid, PyroCodeInvalid):
+            await update.message.reply_text(
+                "❌ That code was wrong. Send the correct code again — remember to break up "
+                "the digits (e.g. `2.3456`, `2 3 4 5 6`):",
+                parse_mode="Markdown",
+            )
+            return
+        except (TelethonCodeExpired, PyroCodeExpired):
+            try:
+                if kind == "string" and fmt == "pyrogram":
+                    sent = await client.send_code(phone)
+                else:
+                    sent = await client.send_code_request(phone)
+                flow["phone_code_hash"] = sent.phone_code_hash
+                channel = describe_sent_code_channel(sent)
+                await update.message.reply_text(
+                    f"⏱️ That code expired — I've already requested a new one.\n"
+                    f"👉 It'll arrive via: {channel}\n\n"
+                    f"Send it once you get it (break up the digits):"
+                )
+            except Exception as e2:
+                await retry_flow(update, context, f"Couldn't request a new code: {type(e2).__name__}: {e2}", client)
+            return
         except Exception as e:
-            await cancel_flow(update, context, f"{type(e).__name__}: {e}", client)
+            await retry_flow(update, context, f"{type(e).__name__}: {e}", client)
             return
         await finish_single_gen(update, context)
         return
@@ -1263,10 +1678,13 @@ async def finish_single_gen(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             session_string = client.session.save()
         await client.disconnect()
-        await update.message.reply_text(
-            f"{banner('Session Ready')}\n"
-            f"👤 Account: {label}\n🔧 Format: {fmt.capitalize()}\n\n"
-            f"🔑 *String Session:*\n`{session_string}`",
+        await deliver_sensitive(
+            update, context,
+            text=(
+                f"{banner('Session Ready')}\n"
+                f"👤 Account: {label}\n🔧 Format: {fmt.capitalize()}\n\n"
+                f"🔑 *String Session:*\n`{session_string}`"
+            ),
             parse_mode="Markdown",
         )
     else:  # file
@@ -1274,11 +1692,11 @@ async def finish_single_gen(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await client.disconnect()
         gen_dir = await gen_dir_for(update)
         file_path = os.path.join(gen_dir, safe_phone(flow["phone"]) + ".session")
-        await update.message.reply_text(
-            f"{banner('Session Ready')}\n👤 Account: {label}\n🔧 Format: Session File (.session)",
-            parse_mode="Markdown",
+        await deliver_sensitive(
+            update, context,
+            document_path=file_path,
+            caption=f"📁 {label} — keep this file private.",
         )
-        await update.message.reply_document(file_path, caption="📁 Keep this file private.")
 
     await update.message.reply_text("All done 👍", reply_markup=back_to_menu_keyboard())
 
@@ -1392,6 +1810,32 @@ async def zip_handle_otp(update: Update, context: ContextTypes.DEFAULT_TYPE, raw
         flow["step"] = "zip_2fa"
         await update.message.reply_text(f"🔒 {phone} has 2-Step Verification. Send the password:")
         return
+    except TelethonCodeInvalid:
+        await update.message.reply_text(
+            f"❌ {phone} — that code was wrong. Send the correct code again "
+            f"(break up the digits, e.g. `2.3456`):",
+            parse_mode="Markdown",
+        )
+        return
+    except TelethonCodeExpired:
+        try:
+            sent = await client.send_code_request(phone)
+            flow["phone_code_hash"] = sent.phone_code_hash
+            channel = describe_sent_code_channel(sent)
+            await update.message.reply_text(
+                f"⏱️ {phone} — that code expired, I've requested a new one.\n"
+                f"👉 It'll arrive via: {channel}\n\nSend it once you get it:"
+            )
+        except Exception as e2:
+            await update.message.reply_text(
+                f"❌ {phone} — couldn't request a new code ({type(e2).__name__}: {e2}). Skipping."
+            )
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+            await zip_advance(update, context)
+        return
     except Exception as e:
         secs = flood_wait_seconds(e)
         if secs:
@@ -1473,8 +1917,9 @@ async def zip_advance(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             f"{banner('Zip Ready')}\n{len(collected)} / {len(flow['phones'])} accounts generated."
         )
-        await context.bot.send_document(
-            chat_id, zip_path, caption=f"📦 {len(collected)} .session files — keep this private."
+        await deliver_sensitive(
+            update, context, document_path=zip_path,
+            caption=f"📦 {len(collected)} .session files — keep this private.",
         )
         await update.message.reply_text("All done 👍", reply_markup=back_to_menu_keyboard())
 
@@ -1533,6 +1978,21 @@ EXPLAIN = {
     "gen_string": "Produces only a copy-paste *string session* — Telethon or Pyrogram format.",
     "gen_file": "Produces a *.session* (sqlite) file for one account — asks for your own API_ID / API_HASH.",
     "gen_zip": "Produces *2 or more* .session files at once, bundled into a single .zip.",
+    "regen": (
+        "Send a .zip of EXISTING, already-valid .session files (any mix of "
+        "Telethon / Pyrogram). For each one, this:\n\n"
+        "1. Logs in with the old session (no OTP needed — it's already valid) "
+        "and reads its phone number.\n"
+        "2. Requests a brand-new login code for that same number. Since the "
+        "account already has an active session, Telegram delivers this one "
+        "INSIDE the app — not SMS/call — so it can be read automatically.\n"
+        "3. Signs in fresh and builds a new session string, sent straight to "
+        "your DM, one account at a time.\n\n"
+        "Invalid / already-logged-out sessions in the zip are skipped and "
+        "reported, not treated as failures.\n\n"
+        "This is separate from the normal Generate flow — that one is "
+        "untouched and still asks you to type the code yourself."
+    ),
     "changer": (
         "Convert a session from one library's format to the other. The "
         "same login (dc + auth key) is rewritten into the other format's "
@@ -1580,6 +2040,12 @@ def main_menu_keyboard():
             InlineKeyboardButton("🆕 Generate", callback_data="menu:generate"),
             InlineKeyboardButton("🔄 Changer", callback_data="menu:changer"),
         ],
+        [
+            InlineKeyboardButton("⚡ Quick Generate", callback_data="menu:quickgen"),
+        ],
+        [
+            InlineKeyboardButton("♻️ Regenerate Sessions", callback_data="menu:regen"),
+        ],
     ])
 
 
@@ -1614,6 +2080,15 @@ def terminator_confirm_keyboard():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("✅ Yes, proceed", callback_data="confirm:term_yes")],
         [InlineKeyboardButton("↩️ Cancel", callback_data="confirm:term_no")],
+    ])
+
+
+def quick_generate_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔸 String (Telethon)", callback_data="quickgen:telethon")],
+        [InlineKeyboardButton("🔹 String (Pyrogram)", callback_data="quickgen:pyrogram")],
+        [InlineKeyboardButton("📦 Zip Session", callback_data="quickgen:zip")],
+        back_row("backmenu"),
     ])
 
 
@@ -1781,6 +2256,27 @@ async def on_menu_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
+    if choice == "quickgen":
+        await query.edit_message_text(
+            f"{banner('Quick Generate')}\n"
+            f"One tap, straight to Step 1 — no extra menu screens.",
+            reply_markup=quick_generate_keyboard(),
+            parse_mode="Markdown",
+        )
+        return
+
+    if choice == "regen":
+        context.user_data["regen_state"] = {
+            "dir": None, "sessions": [], "api_pairs": [], "step": "collect",
+            "seen_phones": set(), "invalid": 0, "duplicates": 0,
+        }
+        await query.edit_message_text(
+            f"{banner('Regenerate Sessions')}\n{EXPLAIN['regen']}",
+            reply_markup=InlineKeyboardMarkup([back_row("backmenu")]),
+            parse_mode="Markdown",
+        )
+        return
+
     # choice == "generate"
     await query.edit_message_text(
         f"{banner('Generate Session')}\n{EXPLAIN['generate']}",
@@ -1881,6 +2377,25 @@ async def on_changer_direction_chosen(update: Update, context: ContextTypes.DEFA
     )
 
 
+async def on_quick_generate_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """The 3 Quick Generate buttons jump straight to Step 1 of the SAME
+    existing flows (String/Zip) — no new logic, just skipping the extra
+    menu screens in between."""
+    query = update.callback_query
+    await query.answer()
+    choice = query.data.split(":", 1)[1]  # telethon | pyrogram | zip
+
+    if choice == "zip":
+        context.user_data["gen_flow"] = {"kind": "zip", "step": "api_id"}
+        await query.edit_message_text(f"{banner('Zip Session')}\n{EXPLAIN['gen_zip']}", parse_mode="Markdown")
+        await gen_ask_api_id(query.message.reply_text)
+        return
+
+    context.user_data["gen_flow"] = {"kind": "string", "format": choice, "step": "api_id"}
+    await query.edit_message_text(f"Format: *{choice.capitalize()}*", parse_mode="Markdown")
+    await gen_ask_api_id(query.message.reply_text)
+
+
 async def on_string_format_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
@@ -1911,6 +2426,10 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if "dedupe_state" in context.user_data:
         await handle_dedupe_document(update, context)
+        return
+
+    if "regen_state" in context.user_data and context.user_data["regen_state"]["step"] == "collect":
+        await handle_regen_document(update, context)
         return
 
     if "gen_flow" in context.user_data:
@@ -1973,6 +2492,10 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Send a .session file or a .zip containing .session files.")
         return
 
+    if "regen_state" in context.user_data:
+        await handle_regen_text(update, context)
+        return
+
     flow = context.user_data.get("gen_flow")
     if flow:
         if flow["kind"] == "zip":
@@ -2015,9 +2538,12 @@ def main():
     app.add_handler(CallbackQueryHandler(on_terminator_confirm, pattern=r"^confirm:"))
     app.add_handler(CallbackQueryHandler(on_merge_done, pattern=r"^mergedone:"))
     app.add_handler(CallbackQueryHandler(on_dedupe_done, pattern=r"^dedupedone:"))
+    app.add_handler(CallbackQueryHandler(on_regen_collect_done, pattern=r"^regendone:"))
+    app.add_handler(CallbackQueryHandler(on_regen_begin, pattern=r"^regenbegin:"))
     app.add_handler(CallbackQueryHandler(on_back_to_menu, pattern=r"^backmenu$"))
     app.add_handler(CallbackQueryHandler(on_gen_kind_chosen, pattern=r"^gen:"))
     app.add_handler(CallbackQueryHandler(on_string_format_chosen, pattern=r"^genfmt:"))
+    app.add_handler(CallbackQueryHandler(on_quick_generate_chosen, pattern=r"^quickgen:"))
     app.add_handler(CallbackQueryHandler(on_changer_direction_chosen, pattern=r"^convdir:"))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))

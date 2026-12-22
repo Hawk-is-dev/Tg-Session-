@@ -517,10 +517,29 @@ async def _fetch_self_sent_code(old_client, lib: str, since_ts: float):
     return None
 
 
+async def _new_client_for_format(output_format: str, api_id: int, api_hash: str, file_path: str = None):
+    """Creates the brand-new (not-yet-signed-in) client for the chosen
+    output format. 'zip' uses a real file-backed Telethon session so the
+    result is a normal .session file; the other two are in-memory."""
+    if output_format == "pyrogram":
+        client = PyroClient(name="mem", api_id=api_id, api_hash=api_hash, in_memory=True)
+        await client.connect()
+        return client
+    if output_format == "zip":
+        client = TelethonClient(file_path, api_id, api_hash)
+        await client.connect()
+        return client
+    client = TelethonClient(TelethonStringSession(), api_id, api_hash)
+    await client.connect()
+    return client
+
+
 async def run_regen_batch(context: ContextTypes.DEFAULT_TYPE, user_id: int, chat_id: int, state: dict):
     sessions = state["sessions"]
+    output_format = state["output_format"]
     total = len(sessions)
     done_ok, failed = 0, 0
+    zip_file_paths = []  # only used for output_format == "zip"
 
     for idx, item in enumerate(sessions):
         phone = item["phone"]
@@ -539,10 +558,17 @@ async def run_regen_batch(context: ContextTypes.DEFAULT_TYPE, user_id: int, chat
 
             since_ts = time.time()  # wall-clock, compared against message dates below
 
-            # Fresh client, user-supplied api credentials — this becomes the new session.
-            new_client = TelethonClient(TelethonStringSession(), api_pair["api_id"], api_pair["api_hash"])
-            await new_client.connect()
-            sent = await new_client.send_code_request(phone)
+            new_file_path = None
+            if output_format == "zip":
+                new_file_path = os.path.join(state["dir"], f"regen_{safe_phone(phone)}")
+            new_client = await _new_client_for_format(
+                output_format, api_pair["api_id"], api_pair["api_hash"], file_path=new_file_path
+            )
+
+            if output_format == "pyrogram":
+                sent = await new_client.send_code(phone)
+            else:
+                sent = await new_client.send_code_request(phone)
 
             code = await _fetch_self_sent_code(old_client, old_lib, since_ts)
             if not code:
@@ -551,8 +577,11 @@ async def run_regen_batch(context: ContextTypes.DEFAULT_TYPE, user_id: int, chat
                 continue
 
             try:
-                await new_client.sign_in(phone=phone, code=code, phone_code_hash=sent.phone_code_hash)
-            except TelethonPasswordNeeded:
+                if output_format == "pyrogram":
+                    await new_client.sign_in(phone_number=phone, phone_code_hash=sent.phone_code_hash, phone_code=code)
+                else:
+                    await new_client.sign_in(phone=phone, code=code, phone_code_hash=sent.phone_code_hash)
+            except (TelethonPasswordNeeded, PyroPasswordNeeded):
                 failed += 1
                 await context.bot.send_message(
                     chat_id,
@@ -560,28 +589,43 @@ async def run_regen_batch(context: ContextTypes.DEFAULT_TYPE, user_id: int, chat
                 )
                 continue
 
-            new_string = new_client.session.save()
             done_ok += 1
-            await context.bot.send_message(
-                chat_id,
-                f"🔑 *{phone}*\n`{new_string}`",
-                parse_mode="Markdown",
-            )
+            if output_format == "pyrogram":
+                new_string = await new_client.export_session_string()
+                await context.bot.send_message(chat_id, f"🔑 *{phone}*\n`{new_string}`", parse_mode="Markdown")
+            elif output_format == "zip":
+                new_client.session.save()
+                zip_file_paths.append((new_file_path + ".session", phone))
+            else:
+                new_string = new_client.session.save()
+                await context.bot.send_message(chat_id, f"🔑 *{phone}*\n`{new_string}`", parse_mode="Markdown")
         except Exception as e:
             failed += 1
             await context.bot.send_message(chat_id, f"❌ {phone} — {type(e).__name__}: {e}. Skipped.")
         finally:
-            await disconnect_quietly(old_client, old_lib) if old_client else None
+            if old_client is not None:
+                await disconnect_quietly(old_client, old_lib)
             if new_client is not None:
-                try:
-                    await new_client.disconnect()
-                except Exception:
-                    pass
+                new_lib = "Pyrogram" if output_format == "pyrogram" else "Telethon"
+                await disconnect_quietly(new_client, new_lib)
         await asyncio.sleep(1)
+
+    if output_format == "zip" and zip_file_paths:
+        zip_path = os.path.join(state["dir"], "regenerated_sessions.zip")
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            for fpath, phone in zip_file_paths:
+                zf.write(fpath, arcname=f"{safe_phone(phone)}.session")
+        try:
+            await context.bot.send_document(
+                chat_id, zip_path,
+                caption=f"📦 {len(zip_file_paths)} regenerated .session file(s) — keep this private.",
+            )
+        except TelegramError:
+            await context.bot.send_message(chat_id, "⚠️ Couldn't deliver the final zip — DM me first, then try again.")
 
     await context.bot.send_message(
         chat_id,
-        f"✅ Done — {done_ok}/{total} new session(s) sent above, {failed} skipped.",
+        f"✅ Done — {done_ok}/{total} new session(s) ready, {failed} skipped.",
         reply_markup=back_to_menu_keyboard(),
     )
 
@@ -1990,8 +2034,7 @@ EXPLAIN = {
         "your DM, one account at a time.\n\n"
         "Invalid / already-logged-out sessions in the zip are skipped and "
         "reported, not treated as failures.\n\n"
-        "This is separate from the normal Generate flow — that one is "
-        "untouched and still asks you to type the code yourself."
+        "Now send a .session file, or a .zip containing them."
     ),
     "changer": (
         "Convert a session from one library's format to the other. The "
@@ -2042,9 +2085,6 @@ def main_menu_keyboard():
         ],
         [
             InlineKeyboardButton("⚡ Quick Generate", callback_data="menu:quickgen"),
-        ],
-        [
-            InlineKeyboardButton("♻️ Regenerate Sessions", callback_data="menu:regen"),
         ],
     ])
 
@@ -2265,18 +2305,6 @@ async def on_menu_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    if choice == "regen":
-        context.user_data["regen_state"] = {
-            "dir": None, "sessions": [], "api_pairs": [], "step": "collect",
-            "seen_phones": set(), "invalid": 0, "duplicates": 0,
-        }
-        await query.edit_message_text(
-            f"{banner('Regenerate Sessions')}\n{EXPLAIN['regen']}",
-            reply_markup=InlineKeyboardMarkup([back_row("backmenu")]),
-            parse_mode="Markdown",
-        )
-        return
-
     # choice == "generate"
     await query.edit_message_text(
         f"{banner('Generate Session')}\n{EXPLAIN['generate']}",
@@ -2378,22 +2406,24 @@ async def on_changer_direction_chosen(update: Update, context: ContextTypes.DEFA
 
 
 async def on_quick_generate_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """The 3 Quick Generate buttons jump straight to Step 1 of the SAME
-    existing flows (String/Zip) — no new logic, just skipping the extra
-    menu screens in between."""
+    """Quick Generate takes a zip of EXISTING, already-valid .session files
+    and auto-regenerates a fresh one for each account — no phone number, no
+    typing an OTP. The 3 buttons only choose the OUTPUT format:
+    telethon string / pyrogram string / a zip of .session files."""
     query = update.callback_query
     await query.answer()
     choice = query.data.split(":", 1)[1]  # telethon | pyrogram | zip
 
-    if choice == "zip":
-        context.user_data["gen_flow"] = {"kind": "zip", "step": "api_id"}
-        await query.edit_message_text(f"{banner('Zip Session')}\n{EXPLAIN['gen_zip']}", parse_mode="Markdown")
-        await gen_ask_api_id(query.message.reply_text)
-        return
-
-    context.user_data["gen_flow"] = {"kind": "string", "format": choice, "step": "api_id"}
-    await query.edit_message_text(f"Format: *{choice.capitalize()}*", parse_mode="Markdown")
-    await gen_ask_api_id(query.message.reply_text)
+    context.user_data["regen_state"] = {
+        "dir": None, "sessions": [], "api_pairs": [], "step": "collect",
+        "seen_phones": set(), "invalid": 0, "duplicates": 0,
+        "output_format": choice,
+    }
+    label = {"telethon": "Telethon String", "pyrogram": "Pyrogram String", "zip": "Zip of .session files"}[choice]
+    await query.edit_message_text(
+        f"{banner('Quick Generate — ' + label)}\n{EXPLAIN['regen']}",
+        parse_mode="Markdown",
+    )
 
 
 async def on_string_format_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE):

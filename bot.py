@@ -23,6 +23,9 @@ once a flow finishes or is cancelled.
 import os
 import re
 import time
+import uuid
+import imaplib
+import email as email_lib
 import json
 import base64
 import hashlib
@@ -47,6 +50,8 @@ from telethon import TelegramClient as TelethonClient
 from telethon.sessions import StringSession as TelethonStringSession, MemorySession, SQLiteSession
 from telethon.crypto import AuthKey
 from telethon.tl.functions.account import GetAuthorizationsRequest, ResetAuthorizationRequest
+from telethon.tl.functions.account import SendVerifyEmailCodeRequest, VerifyEmailRequest
+from telethon.tl.types import EmailVerifyPurposeLoginChange, EmailVerificationCode
 from telethon.errors import SessionPasswordNeededError as TelethonPasswordNeeded
 from telethon.errors import FloodWaitError as TelethonFloodWait
 from telethon.errors import PhoneCodeInvalidError as TelethonCodeInvalid
@@ -54,6 +59,18 @@ from telethon.errors import PhoneCodeExpiredError as TelethonCodeExpired
 
 from pyrogram import Client as PyroClient
 from pyrogram.raw.functions.account import GetAuthorizations, ResetAuthorization
+try:
+    # Email Changer for Pyrogram-origin sessions. Not verified against a
+    # live Pyrogram install — if these names are wrong for the installed
+    # version, Email Changer just skips Pyrogram sessions instead of
+    # crashing the whole bot (Telethon sessions are unaffected either way).
+    from pyrogram.raw.functions.account import SendVerifyEmailCode, VerifyEmail
+    from pyrogram.raw.types import EmailVerifyPurposeLoginChange as PyroEmailPurpose
+    from pyrogram.raw.types import EmailVerificationCode as PyroEmailCode
+    PYRO_EMAIL_SUPPORTED = True
+except ImportError:
+    SendVerifyEmailCode = VerifyEmail = PyroEmailPurpose = PyroEmailCode = None
+    PYRO_EMAIL_SUPPORTED = False
 from pyrogram.errors import SessionPasswordNeeded as PyroPasswordNeeded
 from pyrogram.errors import FloodWait as PyroFloodWait
 from pyrogram.errors import PhoneCodeInvalid as PyroCodeInvalid
@@ -70,6 +87,18 @@ log = logging.getLogger("session-control-center")
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 BOT_API_ID = int(os.environ["API_ID"])
 BOT_API_HASH = os.environ["API_HASH"]
+
+# Email Changer — "plus addressing" (Gmail/most providers ignore everything
+# after "+" in the local part), so ONE real inbox can receive the
+# verification code for every account. Optional: Email Changer just tells
+# the user clearly if these aren't set, nothing else breaks without them.
+BASE_EMAIL = os.environ.get("BASE_EMAIL", "")
+EMAIL_ADDRESS = os.environ.get("EMAIL_ADDRESS", "")
+EMAIL_APP_PASSWORD = os.environ.get("EMAIL_APP_PASSWORD", "")
+EMAIL_IMAP_HOST = os.environ.get("EMAIL_IMAP_HOST", "imap.gmail.com")
+EMAIL_IMAP_PORT = int(os.environ.get("EMAIL_IMAP_PORT", "993"))
+EMAIL_WAIT_SECONDS = int(os.environ.get("EMAIL_WAIT_SECONDS", "180"))
+EMAIL_BULK_DELAY_SECONDS = int(os.environ.get("EMAIL_BULK_DELAY_SECONDS", "5"))
 
 WORK_DIR = "work"
 
@@ -2022,6 +2051,26 @@ EXPLAIN = {
     "gen_string": "Produces only a copy-paste *string session* — Telethon or Pyrogram format.",
     "gen_file": "Produces a *.session* (sqlite) file for one account — asks for your own API_ID / API_HASH.",
     "gen_zip": "Produces *2 or more* .session files at once, bundled into a single .zip.",
+    "otpreader": (
+        "Send a single .session file, or a .zip of them.\n\n"
+        "One session → one message with a *Get OTP* button.\n"
+        "A zip → every account's message is sent right away as it's read — "
+        "no waiting, no 'Next' button.\n\n"
+        "Tapping Get OTP edits that SAME message in place with the code — "
+        "never a new message — and only shows a code read within the last "
+        "15 minutes. Nothing older is ever shown as if it just arrived; "
+        "tap *Refresh OTP* any time to check again."
+    ),
+    "emailchange": (
+        "Send a single .session file, or a .zip of them. For each account, "
+        "this sets its login-recovery email to a unique "
+        "`yourgmail+label@gmail.com` address (Gmail-style plus addressing — "
+        "lands in ONE real inbox you control), reads the verification code "
+        "back out of that inbox automatically, and confirms it. No typing "
+        "needed, one account at a time.\n\n"
+        "Needs `BASE_EMAIL`, `EMAIL_ADDRESS` and `EMAIL_APP_PASSWORD` set on "
+        "the server — ask me if those aren't configured yet."
+    ),
     "regen": (
         "Send a .zip of EXISTING, already-valid .session files (any mix of "
         "Telethon / Pyrogram). For each one, this:\n\n"
@@ -2086,6 +2135,12 @@ def main_menu_keyboard():
         [
             InlineKeyboardButton("⚡ Quick Generate", callback_data="menu:quickgen"),
         ],
+        [
+            InlineKeyboardButton("✉️ Email Changer", callback_data="menu:emailchange"),
+        ],
+        [
+            InlineKeyboardButton("📨 OTP Reader", callback_data="menu:otpreader"),
+        ],
     ])
 
 
@@ -2121,6 +2176,385 @@ def terminator_confirm_keyboard():
         [InlineKeyboardButton("✅ Yes, proceed", callback_data="confirm:term_yes")],
         [InlineKeyboardButton("↩️ Cancel", callback_data="confirm:term_no")],
     ])
+
+
+# ════════════════════════════════════════════════════════════════
+#  OTP READER — a single .session behaves exactly like the reference
+#  OTP-reader bot (one message, a Get OTP button). A .zip instead sends
+#  every account's own message IMMEDIATELY as each session is read — no
+#  "Next" button, no waiting. Tapping Get OTP edits THAT SAME message in
+#  place (never a new message) and only ever shows a code read within the
+#  last OTP_FRESHNESS_SECONDS — an old/stale message sitting in 777000's
+#  history is never shown as if it just arrived.
+# ════════════════════════════════════════════════════════════════
+
+OTP_FRESHNESS_SECONDS = 15 * 60
+OTP_SEND_PACE_SECONDS = 0.4
+
+
+def otp_get_keyboard(short_id: str, refreshed: bool = False) -> InlineKeyboardMarkup:
+    label = "🔄 Refresh OTP" if refreshed else "🔑 Get OTP"
+    return InlineKeyboardMarkup([[InlineKeyboardButton(label, callback_data=f"otpget:{short_id}")]])
+
+
+async def register_otp_session(context: ContextTypes.DEFAULT_TYPE, path_no_ext: str, lib: str) -> str:
+    store = context.bot_data.setdefault("otp_sessions", {})
+    short_id = uuid.uuid4().hex[:10]
+    store[short_id] = {"path_no_ext": path_no_ext, "lib": lib}
+    return short_id
+
+
+async def fetch_fresh_otp(path_no_ext: str, lib: str):
+    """Returns (code, error) — error is a short human reason when nothing
+    fresh was found (expired session, no message, etc.), None on success."""
+    client = None
+    try:
+        if lib == "Telethon":
+            client = await get_authorized_telethon_client(session_path_no_ext=path_no_ext)
+        else:
+            client = await get_authorized_pyrogram_client(session_path_no_ext=path_no_ext)
+    except Exception as e:
+        return None, f"session no longer valid ({type(e).__name__})"
+
+    try:
+        cutoff = time.time() - OTP_FRESHNESS_SECONDS
+        if lib == "Telethon":
+            messages = await client.get_messages(TELEGRAM_SERVICE_ID, limit=5)
+            for m in messages:
+                msg_ts = m.date.timestamp() if m.date else 0
+                if msg_ts < cutoff:
+                    continue
+                match = _CODE_RE.search(m.message or "")
+                if match:
+                    return match.group(1), None
+        else:
+            async for m in client.get_chat_history(TELEGRAM_SERVICE_ID, limit=5):
+                msg_date = m.date
+                msg_ts = msg_date.timestamp() if hasattr(msg_date, "timestamp") else (msg_date or 0)
+                if msg_ts < cutoff:
+                    continue
+                match = _CODE_RE.search(m.text or m.caption or "")
+                if match:
+                    return match.group(1), None
+        return None, None  # connected fine, just nothing fresh
+    except Exception as e:
+        return None, f"{type(e).__name__}: {e}"
+    finally:
+        await disconnect_quietly(client, lib)
+
+
+async def on_otp_get(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    short_id = query.data.split(":", 1)[1]
+    store = context.bot_data.get("otp_sessions", {})
+    entry = store.get(short_id)
+    if not entry:
+        await query.answer("❌ This session isn't available anymore — resend the file.", show_alert=True)
+        return
+
+    await query.answer("🔍 Checking...")
+    code, err = await fetch_fresh_otp(entry["path_no_ext"], entry["lib"])
+
+    base_label = query.message.text.split("\n", 1)[0]  # the phone/label line, unchanged across refreshes
+    if code:
+        text = f"{base_label}\nOTP - {code}"
+    elif err:
+        text = f"{base_label}\n⚠️ {err}"
+    else:
+        text = f"{base_label}\nNo OTP received yet."
+
+    try:
+        await query.edit_message_text(text, reply_markup=otp_get_keyboard(short_id, refreshed=True))
+    except Exception:
+        pass  # "message not modified" if the same text came back twice in a row — harmless
+
+
+async def handle_otpreader_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    state = context.user_data["otpreader_state"]
+    if state["dir"] is None:
+        state["dir"] = await merge_dir_for(update)
+
+    doc = update.message.document
+    fname = doc.file_name or "file"
+    local_path = os.path.join(state["dir"], f"{state['seen']}_{fname}")
+    state["seen"] += 1
+    tg_file = await doc.get_file()
+    await tg_file.download_to_drive(local_path)
+
+    session_paths = []
+    if fname.lower().endswith(".session"):
+        session_paths = [(local_path, fname)]
+    elif fname.lower().endswith(".zip"):
+        extract_dir = local_path + "_x"
+        os.makedirs(extract_dir, exist_ok=True)
+        try:
+            with zipfile.ZipFile(local_path, "r") as z:
+                z.extractall(extract_dir)
+        except zipfile.BadZipFile:
+            await update.message.reply_text("❌ That file isn't a valid zip.")
+            return
+        for dirpath, _, files in os.walk(extract_dir):
+            for f in files:
+                if f.endswith(".session"):
+                    session_paths.append((os.path.join(dirpath, f), f))
+        if not session_paths:
+            await update.message.reply_text("⚠️ No .session files found inside that zip.")
+            return
+    else:
+        await update.message.reply_text("Send a .session file, or a .zip containing .session files.")
+        return
+
+    for i, (p, name) in enumerate(session_paths):
+        path_no_ext = p[:-len(".session")] if p.endswith(".session") else p
+        client, lib = None, None
+        try:
+            client = await get_authorized_telethon_client(session_path_no_ext=path_no_ext)
+            lib = "Telethon"
+        except Exception:
+            try:
+                client = await get_authorized_pyrogram_client(session_path_no_ext=path_no_ext)
+                lib = "Pyrogram"
+            except Exception:
+                client = None
+
+        if client is None:
+            await update.message.reply_text(f"⚪ {name} — invalid / logged-out, skipped.")
+            continue
+
+        try:
+            me = await client.get_me()
+            label = phone_label(me)
+        except Exception:
+            label = name
+        await disconnect_quietly(client, lib)
+
+        short_id = await register_otp_session(context, path_no_ext, lib)
+        await update.message.reply_text(label, reply_markup=otp_get_keyboard(short_id))
+
+        if i < len(session_paths) - 1:
+            await asyncio.sleep(OTP_SEND_PACE_SECONDS)
+
+    context.user_data.pop("otpreader_state", None)
+
+
+# ════════════════════════════════════════════════════════════════
+#  EMAIL CHANGER — sets the account's login-recovery email using Gmail
+#  "plus addressing": harshvardhanchauhan147+919508577491@gmail.com still
+#  lands in ONE real inbox (harshvardhanchauhan147@gmail.com), so every
+#  account gets a unique-looking address without needing a separate real
+#  mailbox per account. IMAP reads the verification code back out.
+#  Telethon sessions use the well-established Telethon TL calls below
+#  (SendVerifyEmailCodeRequest / VerifyEmailRequest). Pyrogram sessions use
+#  the raw-function equivalents, guarded by PYRO_EMAIL_SUPPORTED — this
+#  Pyrogram path has NOT been exercised against live Telegram, only the
+#  Telethon path has real-world evidence of working (it reached "waiting
+#  for the code" with no error). Verify the Pyrogram path on first use.
+# ════════════════════════════════════════════════════════════════
+
+def generate_plus_email(label: str) -> str:
+    local, _, domain = BASE_EMAIL.partition("@")
+    clean = re.sub(r"[^a-zA-Z0-9]", "", label)[:30] or uuid.uuid4().hex[:8]
+    return f"{local}+{clean}@{domain}"
+
+
+def _imap_poll_for_code(target_email: str, since_ts: float, timeout: int):
+    """Blocking IMAP search — runs in a thread via asyncio.to_thread.
+
+    Deliberately does NOT filter on the UNSEEN flag: if a person opens
+    their own Gmail app to check whether the mail arrived, that alone marks
+    it 'read', and an UNSEEN-only search would then find nothing even
+    though the mail is sitting right there. Instead this searches ALL mail
+    addressed to target_email and keeps only messages whose own Date header
+    is at or after since_ts (so a stale/old message to the same
+    plus-address from a previous run can't be picked up by mistake), then
+    takes the newest match."""
+    deadline = time.time() + timeout
+    code_re = re.compile(r"\b(\d{5,6})\b")
+
+    while time.time() < deadline:
+        try:
+            conn = imaplib.IMAP4_SSL(EMAIL_IMAP_HOST, EMAIL_IMAP_PORT)
+            conn.login(EMAIL_ADDRESS, EMAIL_APP_PASSWORD)
+            conn.select("INBOX")
+            status, data = conn.search(None, "TO", f'"{target_email}"')
+            if status == "OK" and data and data[0]:
+                candidates = []
+                for msg_id in data[0].split():
+                    status, msg_data = conn.fetch(msg_id, "(RFC822)")
+                    if status != "OK" or not msg_data or not msg_data[0]:
+                        continue
+                    msg = email_lib.message_from_bytes(msg_data[0][1])
+
+                    to_header = str(msg.get("To", ""))
+                    if target_email.lower() not in to_header.lower():
+                        continue
+
+                    date_header = msg.get("Date")
+                    try:
+                        msg_ts = email_lib.utils.mktime_tz(email_lib.utils.parsedate_tz(date_header))
+                    except Exception:
+                        msg_ts = time.time()  # can't tell — don't discard it over this
+                    if msg_ts < since_ts - 30:  # small slack for clock skew
+                        continue
+
+                    text_parts = [str(msg.get("Subject", ""))]
+                    if msg.is_multipart():
+                        for part in msg.walk():
+                            if part.get_content_type() == "text/plain":
+                                try:
+                                    text_parts.append(part.get_payload(decode=True).decode(errors="ignore"))
+                                except Exception:
+                                    pass
+                    else:
+                        try:
+                            text_parts.append(msg.get_payload(decode=True).decode(errors="ignore"))
+                        except Exception:
+                            pass
+
+                    match = code_re.search(" ".join(text_parts))
+                    if match:
+                        candidates.append((msg_ts, match.group(1)))
+
+                if candidates:
+                    candidates.sort(key=lambda c: c[0], reverse=True)
+                    conn.logout()
+                    return candidates[0][1]
+            conn.logout()
+        except Exception:
+            logging.exception("IMAP poll error")
+        time.sleep(4)
+    return None
+
+
+async def wait_for_email_code(target_email: str, since_ts: float, timeout: int = EMAIL_WAIT_SECONDS):
+    return await asyncio.to_thread(_imap_poll_for_code, target_email, since_ts, timeout)
+
+
+async def change_email_for_one(context: ContextTypes.DEFAULT_TYPE, chat_id: int, path_no_ext: str, display_name: str):
+    client, lib = None, None
+    try:
+        client = await get_authorized_telethon_client(session_path_no_ext=path_no_ext)
+        lib = "Telethon"
+    except Exception:
+        try:
+            client = await get_authorized_pyrogram_client(session_path_no_ext=path_no_ext)
+            lib = "Pyrogram"
+        except Exception:
+            client = None
+
+    if client is None:
+        await context.bot.send_message(chat_id, f"⚪ {display_name} — invalid / logged-out, skipped.")
+        return
+
+    try:
+        me = await client.get_me()
+    except Exception:
+        await context.bot.send_message(chat_id, f"⚪ {display_name} — couldn't read account info, skipped.")
+        await disconnect_quietly(client, lib)
+        return
+
+    label = phone_label(me)
+
+    if lib == "Pyrogram" and not PYRO_EMAIL_SUPPORTED:
+        await context.bot.send_message(
+            chat_id, f"⚠️ {label} — Pyrogram email-change isn't available on this deploy, skipped."
+        )
+        await disconnect_quietly(client, lib)
+        return
+
+    if not BASE_EMAIL or not EMAIL_ADDRESS or not EMAIL_APP_PASSWORD:
+        await context.bot.send_message(
+            chat_id, "❌ BASE_EMAIL / EMAIL_ADDRESS / EMAIL_APP_PASSWORD aren't set on this deploy."
+        )
+        await disconnect_quietly(client, lib)
+        return
+
+    new_email = generate_plus_email(label.lstrip("+@"))
+    since_ts = time.time()
+
+    try:
+        if lib == "Telethon":
+            await client(SendVerifyEmailCodeRequest(purpose=EmailVerifyPurposeLoginChange(), email=new_email))
+        else:
+            await client.invoke(SendVerifyEmailCode(purpose=PyroEmailPurpose(), email=new_email))
+    except Exception as e:
+        await context.bot.send_message(
+            chat_id, f"❌ {label} — couldn't request the email change.\n\nReason: {type(e).__name__}: {e}"
+        )
+        await disconnect_quietly(client, lib)
+        return
+
+    await context.bot.send_message(chat_id, f"📧 {label} → `{new_email}` — waiting for the code...", parse_mode="Markdown")
+
+    code = await wait_for_email_code(new_email, since_ts)
+    if not code:
+        await context.bot.send_message(
+            chat_id, f"⏱️ {label} — no code arrived within {EMAIL_WAIT_SECONDS}s, skipped."
+        )
+        await disconnect_quietly(client, lib)
+        return
+
+    try:
+        if lib == "Telethon":
+            await client(VerifyEmailRequest(purpose=EmailVerifyPurposeLoginChange(), verification=EmailVerificationCode(code=code)))
+        else:
+            await client.invoke(VerifyEmail(purpose=PyroEmailPurpose(), verification=PyroEmailCode(code=code)))
+    except Exception as e:
+        await context.bot.send_message(
+            chat_id, f"❌ {label} — code arrived but verification failed.\n\nReason: {type(e).__name__}: {e}"
+        )
+        await disconnect_quietly(client, lib)
+        return
+
+    await disconnect_quietly(client, lib)
+    await context.bot.send_message(chat_id, f"✅ {label} — email changed → `{new_email}`", parse_mode="Markdown")
+
+
+async def handle_email_changer_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    state = context.user_data["email_state"]
+    if state["dir"] is None:
+        state["dir"] = await merge_dir_for(update)
+
+    doc = update.message.document
+    fname = doc.file_name or "file"
+    local_path = os.path.join(state["dir"], f"{state['seen']}_{fname}")
+    state["seen"] += 1
+    tg_file = await doc.get_file()
+    await tg_file.download_to_drive(local_path)
+
+    session_paths = []
+    if fname.lower().endswith(".session"):
+        session_paths = [(local_path, fname)]
+    elif fname.lower().endswith(".zip"):
+        extract_dir = local_path + "_x"
+        os.makedirs(extract_dir, exist_ok=True)
+        try:
+            with zipfile.ZipFile(local_path, "r") as z:
+                z.extractall(extract_dir)
+        except zipfile.BadZipFile:
+            await update.message.reply_text("❌ That file isn't a valid zip.")
+            return
+        for dirpath, _, files in os.walk(extract_dir):
+            for f in files:
+                if f.endswith(".session"):
+                    session_paths.append((os.path.join(dirpath, f), f))
+        if not session_paths:
+            await update.message.reply_text("⚠️ No .session files found inside that zip.")
+            return
+    else:
+        await update.message.reply_text("Send a .session file, or a .zip containing .session files.")
+        return
+
+    chat_id = update.effective_chat.id
+    await update.message.reply_text(f"📦 Found {len(session_paths)} session(s) — changing email one by one...")
+
+    for i, (p, name) in enumerate(session_paths):
+        path_no_ext = p[:-len(".session")] if p.endswith(".session") else p
+        await change_email_for_one(context, chat_id, path_no_ext, name)
+        if i < len(session_paths) - 1:
+            await asyncio.sleep(EMAIL_BULK_DELAY_SECONDS)
+
+    await update.message.reply_text("🏁 Email Changer batch done.", reply_markup=back_to_menu_keyboard())
 
 
 def quick_generate_keyboard():
@@ -2296,6 +2730,24 @@ async def on_menu_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
+    if choice == "otpreader":
+        context.user_data["otpreader_state"] = {"dir": None, "seen": 0}
+        await query.edit_message_text(
+            f"{banner('OTP Reader')}\n{EXPLAIN['otpreader']}",
+            reply_markup=InlineKeyboardMarkup([back_row("backmenu")]),
+            parse_mode="Markdown",
+        )
+        return
+
+    if choice == "emailchange":
+        context.user_data["email_state"] = {"dir": None, "seen": 0}
+        await query.edit_message_text(
+            f"{banner('Email Changer')}\n{EXPLAIN['emailchange']}",
+            reply_markup=InlineKeyboardMarkup([back_row("backmenu")]),
+            parse_mode="Markdown",
+        )
+        return
+
     if choice == "quickgen":
         await query.edit_message_text(
             f"{banner('Quick Generate')}\n"
@@ -2462,6 +2914,14 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await handle_regen_document(update, context)
         return
 
+    if "email_state" in context.user_data:
+        await handle_email_changer_document(update, context)
+        return
+
+    if "otpreader_state" in context.user_data:
+        await handle_otpreader_document(update, context)
+        return
+
     if "gen_flow" in context.user_data:
         await update.message.reply_text("Finish the current step with text, or /cancel to abort.")
         return
@@ -2526,6 +2986,14 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await handle_regen_text(update, context)
         return
 
+    if "email_state" in context.user_data:
+        await update.message.reply_text("Send a .session file or a .zip containing .session files.")
+        return
+
+    if "otpreader_state" in context.user_data:
+        await update.message.reply_text("Send a .session file or a .zip containing .session files.")
+        return
+
     flow = context.user_data.get("gen_flow")
     if flow:
         if flow["kind"] == "zip":
@@ -2570,6 +3038,7 @@ def main():
     app.add_handler(CallbackQueryHandler(on_dedupe_done, pattern=r"^dedupedone:"))
     app.add_handler(CallbackQueryHandler(on_regen_collect_done, pattern=r"^regendone:"))
     app.add_handler(CallbackQueryHandler(on_regen_begin, pattern=r"^regenbegin:"))
+    app.add_handler(CallbackQueryHandler(on_otp_get, pattern=r"^otpget:"))
     app.add_handler(CallbackQueryHandler(on_back_to_menu, pattern=r"^backmenu$"))
     app.add_handler(CallbackQueryHandler(on_gen_kind_chosen, pattern=r"^gen:"))
     app.add_handler(CallbackQueryHandler(on_string_format_chosen, pattern=r"^genfmt:"))
